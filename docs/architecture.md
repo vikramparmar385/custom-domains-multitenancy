@@ -13,11 +13,12 @@ flowchart LR
         W --> DB
     end
     subgraph Host[Web server host]
-        H[Privileged helper] --> V[Virtual host files]
-        H --> AP[Apache]
+        H[Command allowlist] --> AP[Apache]
+        V[Virtual host files] --> AP
         AP --> F[PHP-FPM or HTTP upstream]
     end
     W --> DNS[DNS resolvers]
+    W --> V
     W --> H
     H --> CA[ACME certificate authority]
     CA -. HTTP challenge .-> AP
@@ -27,9 +28,9 @@ flowchart LR
 | Component | Responsible for | Must not do |
 |---|---|---|
 | Domain API | Validation, authorization, recording intent | Run provisioning in the request |
-| Scheduler | Finding domains due for a check or renewal | Do the slow work itself |
+| Scheduler | Starting the daily renewal run | Change a domain's status |
 | Worker | Moving a domain from one state to the next | Run arbitrary commands as root |
-| Privileged helper | A few fixed operations on config and certificates | Trust its input |
+| Command allowlist | Running a few fixed commands | Accept free-form commands |
 | Apache | TLS, redirects, passing requests on | Decide which tenant a request is for |
 | Application | Mapping host to tenant | Serve hosts that are not active |
 
@@ -40,27 +41,29 @@ A useful record holds:
 - the tenant it belongs to
 - the normalized hostname, with a unique constraint
 - a random verification token
-- the status, plus the last error code and a readable message
-- when the next check is due and when verification expires
+- the status, plus the last error as a readable message
+- when ownership was verified
 - the certificate's expiry date
 
 ## States
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending_dns: submitted
-    pending_dns --> pending_dns: records not ready
-    pending_dns --> provisioning: ownership and routing verified
-    pending_dns --> failed: deadline passed
+    [*] --> pending: submitted
+    pending --> verifying: first DNS check starts
+    verifying --> verifying: records not ready
+    verifying --> verified: ownership and routing confirmed
+    verifying --> failed: attempts used up
+    verified --> provisioning: worker picks it up
     provisioning --> active: HTTPS check passed
-    provisioning --> failed: permanent error or retries exhausted
-    failed --> pending_dns: tenant retries
-    pending_dns --> removing: tenant removes domain
-    provisioning --> removing: tenant removes domain
-    active --> removing: tenant removes domain
-    failed --> removing: tenant removes domain
+    provisioning --> failed: permanent error or attempts used up
+    failed --> pending: tenant submits it again
+    active --> removing: tenant removes it
     removing --> [*]: config and certificate removed
 ```
+
+A tenant can remove a domain from any state. Only the arrow from `active` is
+drawn, to keep the diagram readable.
 
 Use one status field instead of several booleans. Separate "connected" and
 "SSL ready" flags can disagree, and then nobody knows which one is right.
@@ -84,30 +87,41 @@ An A record pointing at your server shows that traffic will arrive. It does not
 show *which tenant* controls the domain, since every tenant is given the same
 address. A TXT record with a token unique to that claim closes the gap.
 
-### Write the virtual host in two phases
+### Load the virtual host in two phases
 
 The HTTPS host needs a certificate that does not exist yet, and the CA needs a
 working HTTP host to issue it. So:
 
-1. Write an HTTP host that answers the ACME challenge, and reload.
+1. Load an HTTP host that answers the ACME challenge.
 2. Issue the certificate.
-3. Add the HTTPS host and the redirect, and reload again.
+3. Reload with the HTTPS host and the redirect switched on.
+
+The reference implementation does this with a single file. Its HTTPS section sits
+inside an Apache `IfFile` block that is ignored until the certificate exists, so
+the second phase is only a reload.
 
 Keep the challenge path outside the redirect so renewals are not affected.
 
 ### Keep the privileged surface small
 
-The worker runs as an ordinary user. The helper is owned by root, cannot be
-edited by the worker, and accepts only a few verbs such as "install site",
-"remove site" and "issue certificate". It validates the hostname again, builds
-paths itself and never takes raw config text or a path from the caller.
+The provisioning worker runs as its own system user, separate from the web user.
+That user can write to one config folder and run two exact commands as root: the
+Apache config test and the reload. Certbot needs no root access, because it keeps
+its files in a folder that the same user owns.
+
+Commands come from a fixed list in the code, and callers can only fill in
+validated values.
+
+Be aware that writing Apache config is itself a powerful permission, since Apache
+starts as root. For stricter isolation, put the write, test and reload steps in a
+small root-owned program that accepts only a hostname.
 
 ### Change Apache config under one lock
 
 Every site shares the same Apache process, so one broken file can block reloads
 for all of them. Hold a server-wide lock while writing, testing and reloading.
-If the test fails, restore the previous file before releasing the lock. Do not
-hold the lock while waiting on the CA.
+If the test fails, remove the new file before releasing the lock. Do not hold the
+lock while waiting on the CA.
 
 ## Connecting Apache to the application
 

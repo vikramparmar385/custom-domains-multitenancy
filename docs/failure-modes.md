@@ -43,7 +43,8 @@ Common mistakes:
 - **The domain added twice.** Some DNS panels append it automatically, creating
   `tenant-domain.example.tenant-domain.example`. Show the short name as well.
 - **Missing `www`.** If the certificate request includes a name with no DNS, the
-  whole request can fail. Check every name before requesting.
+  whole request can fail. The reference implementation requests exactly one name
+  per certificate, so a tenant who also wants `www` adds it as a second domain.
 - **A restrictive CAA record.** It can forbid your CA from issuing. Check for it
   and name it in the error.
 
@@ -69,10 +70,11 @@ reloads fail for everyone, and a full restart could take every site down.
 - Validate hostnames strictly: letters, digits, hyphens and dots, with length
   limits. This also prevents config injection and path tricks.
 - Use a fixed template. Tenants supply a hostname and nothing else.
-- Test before every reload, and restore the previous file if the test fails.
+- Test before every reload, and remove the new file if the test fails.
 - Test once *before* making a change too. If it is already broken, the new
   domain is not to blame.
-- Do not retry. The same input gives the same result, so alert an engineer.
+- Do not retry a rejected new file. The same input gives the same result, so
+  alert an engineer.
 
 ## Certificate issuance fails
 
@@ -80,7 +82,7 @@ reloads fail for everyone, and a full restart could take every site down.
 |---|---|
 | Port 80 blocked | Engineer. Check it from outside at deploy time |
 | Challenge path redirected or sent to the app | Keep it outside redirects and proxy rules |
-| DNS changed after verification | Return the domain to the tenant with a reason |
+| DNS changed after verification | Fail with a reason, so the tenant can fix it and resubmit |
 | CA outage or timeout | Retry with growing delays |
 | CAA record forbids the CA | Tenant |
 
@@ -91,9 +93,10 @@ failed validations and orders per account. The values change, so read your CA's
 current documentation.
 
 - Use the staging environment for development and tests.
-- Check DNS before every request, since failures count too.
+- Check DNS before requesting, since failures count too.
 - Reuse a valid certificate instead of requesting a new one.
-- Respect the retry time the CA returns.
+- Back off for a long time. If your ACME client exposes the CA's retry time, use
+  it. The reference implementation waits a fixed hour.
 - Limit your own request rate, so a bulk import cannot use up the account.
 
 ## Renewal
@@ -119,8 +122,8 @@ Deleting only the database row leaves a virtual host, a certificate and renewal
 attempts that will eventually fail.
 
 - Stop serving the tenant first, then clean up in the background.
-- Delete the site file before the certificate, because a site that refers to a
-  missing certificate fails the config test.
+- Delete the site file before the certificate, because an HTTPS site whose
+  certificate is missing normally fails the config test.
 - Delete the record last, so a failed cleanup can be retried.
 - Run the same cleanup when a whole tenant is deleted.
 - Require fresh verification if the domain is added again. Its DNS may still
@@ -129,8 +132,8 @@ attempts that will eventually fail.
 
 ## Background processing stops
 
-If the worker or scheduler stops, the dashboard keeps accepting domains and
-nothing happens to them.
+If a worker stops, the dashboard keeps accepting domains and nothing happens to
+them. If the scheduler stops, certificates quietly run towards expiry.
 
 - Run the worker under a supervisor and restart it on each deploy.
 - Alert on the age of the oldest job, not only on failed jobs.

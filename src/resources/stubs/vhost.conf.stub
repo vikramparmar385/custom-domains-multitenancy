@@ -1,0 +1,62 @@
+# The Apache config for one tenant domain.
+#
+# VhostManager fills in the placeholders. Tenants supply a hostname and nothing
+# else, so this template decides everything about how their site is served.
+#
+# The certificate does not exist when this file is first loaded, and Apache
+# refuses to load an HTTPS site without one. The IfFile blocks solve that: they
+# are skipped until the certificate appears, and the next reload after that
+# switches HTTPS on. The file itself never has to be rewritten.
+#
+# Requires Apache 2.4.34+ with mod_rewrite, mod_ssl and mod_proxy_fcgi.
+
+<VirtualHost *:80>
+    ServerName {{ domain }}
+
+    # Port 80 serves only the folder that certbot writes its challenges to.
+    DocumentRoot "{{ acme_webroot }}"
+    <Directory "{{ acme_webroot }}">
+        Options None
+        AllowOverride None
+        Require all granted
+    </Directory>
+
+    # The challenge path must never be redirected, or renewals can fail.
+    <IfFile "{{ certificate_path }}/fullchain.pem">
+        RewriteEngine On
+        RewriteCond %{REQUEST_URI} !^/\.well-known/acme-challenge/
+        RewriteRule ^ https://{{ domain }}%{REQUEST_URI} [R=301,NE,L]
+    </IfFile>
+</VirtualHost>
+
+<IfFile "{{ certificate_path }}/fullchain.pem">
+    <VirtualHost *:443>
+        ServerName {{ domain }}
+
+        SSLEngine On
+        SSLCertificateFile "{{ certificate_path }}/fullchain.pem"
+        SSLCertificateKeyFile "{{ certificate_path }}/privkey.pem"
+
+        DocumentRoot "{{ document_root }}"
+        <Directory "{{ document_root }}">
+            Options FollowSymLinks
+            AllowOverride All
+            Require all granted
+        </Directory>
+
+        # Hand PHP to the application through PHP-FPM. The Host header arrives
+        # unchanged, which is how the application finds the tenant.
+        <FilesMatch "\.php$">
+            SetHandler "proxy:unix:{{ fpm_socket }}|fcgi://localhost"
+        </FilesMatch>
+
+        # If the application listens on an HTTP port instead, enable
+        # mod_proxy_http and mod_headers and replace the DocumentRoot, Directory
+        # and FilesMatch sections above with:
+        #
+        #     ProxyPreserveHost On
+        #     RequestHeader set X-Forwarded-Proto "https"
+        #     ProxyPass        / http://127.0.0.1:8080/
+        #     ProxyPassReverse / http://127.0.0.1:8080/
+    </VirtualHost>
+</IfFile>
